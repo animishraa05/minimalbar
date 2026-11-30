@@ -5,7 +5,7 @@
 #   bash ~/.config/polybar/scripts/tests/test_pomodoro.sh
 #   TEST_SECTIONS=ctl,dunst bash ...   # run a subset
 #
-# All state/socket/audio paths are redirected to a temp dir, so
+# All state/data/socket/audio paths are redirected to a temp dir, so
 # a running real pomodoro session and the real mpv are untouched.
 # ─────────────────────────────────────────────────────────────
 set -uo pipefail
@@ -28,7 +28,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$TMP/state" "$TMP/shims"
+mkdir -p "$TMP/state" "$TMP/data" "$TMP/md" "$TMP/shims"
 
 # PATH shims: capture notifications and drive rofi non-interactively.
 cat > "$TMP/shims/dunstify" <<'EOF'
@@ -40,13 +40,18 @@ cat > "$TMP/shims/rofi" <<'EOF'
 n=$(cat "$TEST_TMP/rofi.index" 2>/dev/null || echo 0)
 n=$((n + 1))
 echo "$n" > "$TEST_TMP/rofi.index"
-sed -n "${n}p" "$TEST_TMP/rofi.choices"
+line=$(sed -n "${n}p" "$TEST_TMP/rofi.choices")
+[ -z "$line" ] && exit 1
+printf '%s\n' "$line"
 EOF
 chmod +x "$TMP/shims/dunstify" "$TMP/shims/rofi"
 
 # Test-only paths (the scripts under test must honour these).
 export POMODORO_STATE_DIR="$TMP/state"
+export POMODORO_DATA_DIR="$TMP/data"
+export POMODORO_MD_DIR="$TMP/md"
 export POMODORO_LOG_FILE="$TMP/history.csv"
+export POMODORO_PROMPT_MODE=sync
 export WHITENOISE_CTL="$CTL"
 export WHITENOISE_SOCKET="$TMP/mpv.sock"
 export WHITENOISE_PID_FILE="$TMP/mpv.pid"
@@ -65,8 +70,23 @@ with wave.open(sys.argv[1], "wb") as w:
 PY
 
 ctl() { python3 "$CTL" "$@"; }
-state_file() { printf '%s/polybar_pomodoro_%s' "$POMODORO_STATE_DIR" "$1"; }
-backdate() { printf '%s' "$(( $(date +%s) - $1 ))" > "$(state_file start_time)"; }
+STATE_JSON="$POMODORO_STATE_DIR/polybar_pomodoro_state_v2.json"
+state_field() {
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get(sys.argv[2], ""))' \
+        "$STATE_JSON" "$1" 2>/dev/null || true
+}
+backdate() {
+    python3 - "$(( $(date +%s) - $1 ))" "$STATE_JSON" <<'PY'
+import json, sys
+path = sys.argv[2]
+with open(path) as handle:
+    state = json.load(handle)
+state["started_at"] = float(sys.argv[1])
+with open(path, "w") as handle:
+    json.dump(state, handle)
+PY
+}
+state_json_gone() { [[ ! -e "$STATE_JSON" ]]; }
 
 ok() { printf '  PASS  %s\n' "$1"; PASS=$((PASS + 1)); }
 bad() { printf '  FAIL  %s\n' "$1"; FAIL=$((FAIL + 1)); }
@@ -92,9 +112,13 @@ reset_rofi() {
     : > "$TEST_TMP/rofi.index"
     : > "$TEST_TMP/rofi.choices"
 }
+answers() {
+    printf '%s\n' "$@" > "$TEST_TMP/rofi.choices"
+    : > "$TEST_TMP/rofi.index"
+}
 guard_isolated() {
-    if ! grep -q 'POMODORO_STATE_DIR' "$POMODORO"; then
-        bad "REFUSED: script under test lacks isolated state support (live timer at risk)"
+    if ! grep -q 'POMODORO_STATE_DIR' "$SCRIPTS/pomodoro_lib.py"; then
+        bad "REFUSED: core lacks isolated state support (live timer at risk)"
         return 1
     fi
     return 0
@@ -135,11 +159,12 @@ test_timer() {
     printf '\n[timer]\n'
     local out pair
 
-    # Default start (polybar click when stopped) = 40/20 + music.
-    reset_state
+    # Default start (polybar click when stopped) = 40/20 + topic prompt + music.
+    reset_state; answers "DSA graphs"
     "$POMODORO" toggle
-    eq "default start: work state" "work" "$(cat "$(state_file state)")"
-    eq "default start: 40/20 durations" "2400 1200" "$(cat "$(state_file durations)")"
+    eq "default start: work phase" "work" "$(state_field phase)"
+    eq "default start: 40m work" "2400" "$(state_field planned_work_s)"
+    eq "default start: 20m break" "1200" "$(state_field planned_break_s)"
     sleep 0.6
     eq "default start: music playing" "playing" "$(ctl status 2>&1)"
     out="$("$POMODORO")"
@@ -147,44 +172,48 @@ test_timer() {
 
     # Presets and custom durations all start music.
     for pair in "40 10" "50 15" "45 15"; do
-        reset_state
+        reset_state; answers "DSA graphs"
         "$POMODORO" start $pair
         sleep 0.6
         eq "start $pair: music playing" "playing" "$(ctl status 2>&1)"
     done
 
     # Click pause / resume.
-    reset_state
+    reset_state; answers "DSA graphs"
     "$POMODORO" start 40 10
     sleep 0.6
     "$POMODORO" toggle
-    [[ -f "$(state_file paused)" ]] && ok "click pause writes PAUSED" || bad "PAUSED file missing"
+    [[ -n "$(state_field paused_at)" ]] && ok "click pause writes pause timestamp" || bad "pause timestamp missing"
     eq "click pause: music paused" "paused" "$(ctl status 2>&1)"
     eq "paused label unchanged" " PAUSED" "$("$POMODORO")"
     "$POMODORO" toggle
     eq "click resume: music playing" "playing" "$(ctl status 2>&1)"
 
-    # Work -> chill.
-    reset_state
+    # Work -> chill. End prompt confirms topic and takes an optional note.
+    reset_state; answers "DSA graphs" "DSA graphs" ""
     "$POMODORO" start 1 1
     sleep 0.6
     backdate 61
     out="$("$POMODORO")"
-    eq "work done: state is chill" "chill" "$(cat "$(state_file state)")"
+    eq "work done: phase is chill" "chill" "$(state_field phase)"
     [[ "$out" == " CHILL: "* ]] && ok "work done: CHILL label" || bad "work done: label [$out]"
     eq "work done: music paused" "paused" "$(ctl status 2>&1)"
     has "work done: notification text" "Work is done, now chill." "$(cat "$TEST_TMP/dunst.log")"
     has "work done: critical urgency" "-u critical" "$(cat "$TEST_TMP/dunst.log")"
 
-    # Chill -> work.
+    # Chill -> idle: the next work block requires an explicit start + topic.
     backdate 61
     "$POMODORO" >/dev/null
-    eq "chill done: state is work" "work" "$(cat "$(state_file state)")"
-    eq "chill done: music playing" "playing" "$(ctl status 2>&1)"
-    has "chill done: notification text" "Chill done, get back to work." "$(cat "$TEST_TMP/dunst.log")"
-    eq "two transition notifications" "2" "$(wc -l < "$TEST_TMP/dunst.log")"
+    eq "chill done: label is Start" " Start" "$("$POMODORO")"
+    state_json_gone && ok "chill done: state cleared" || bad "chill done: state left behind"
+    eq "chill done: music stopped" "stopped" "$(ctl status 2>&1)"
+    has "chill done: notification text" "Chill done." "$(cat "$TEST_TMP/dunst.log")"
+    eq "two critical transition notifications" "2" "$(grep -c -- '-u critical' "$TEST_TMP/dunst.log")"
 
     # Resuming a paused timer during chill must NOT restart music.
+    reset_state; answers "DSA graphs" "DSA graphs" ""
+    "$POMODORO" start 1 1
+    sleep 0.6
     backdate 61
     "$POMODORO" >/dev/null
     "$POMODORO" toggle
@@ -192,7 +221,7 @@ test_timer() {
     eq "resume during chill keeps music paused" "paused" "$(ctl status 2>&1)"
 
     # Strict per-tick enforcement (manual override reverted within 1s).
-    reset_state
+    reset_state; answers "DSA graphs" "DSA graphs" ""
     "$POMODORO" start 1 1
     sleep 0.6
     ctl pause >/dev/null 2>&1
@@ -206,14 +235,12 @@ test_timer() {
     "$POMODORO" >/dev/null
     eq "tick re-forces pause during chill" "paused" "$(ctl status 2>&1)"
 
-    # Stop quits the player and clears all state files.
+    # Stop clears state and quits the player.
+    answers "DSA graphs" "DSA graphs" ""
     "$POMODORO" stop
     eq "stop label" " Start" "$("$POMODORO")"
     eq "stop quits music" "stopped" "$(ctl status 2>&1)"
-    local f
-    for f in state start_time paused durations logged; do
-        [[ ! -e "$(state_file "$f")" ]] && ok "stop removes $f" || bad "stop left $f behind"
-    done
+    state_json_gone && ok "stop removes state" || bad "stop left state behind"
 
     # No timer: standalone white noise is left alone.
     reset_state
@@ -222,12 +249,14 @@ test_timer() {
     "$POMODORO" >/dev/null
     eq "no timer: tick leaves music alone" "playing" "$(ctl status 2>&1)"
 
-    # Partial-session logging still writes to the isolated CSV.
-    reset_state
+    # Partial-session logging still writes to the isolated log files.
+    reset_state; answers "DSA graphs" "DSA graphs" ""
     "$POMODORO" start 1 1
     sleep 0.6
     "$POMODORO" stop
-    [[ -s "$POMODORO_LOG_FILE" ]] && ok "partial session logged" || bad "CSV log is empty"
+    [[ -s "$POMODORO_DATA_DIR/events.jsonl" ]] && ok "event log written" || bad "event log empty"
+    grep -q '"type": "session_stopped"' "$POMODORO_DATA_DIR/events.jsonl" \
+        && ok "partial session recorded as stopped" || bad "no stopped session in event log"
 }
 
 # ── rofi menu paths ───────────────────────────────────────────
@@ -236,18 +265,19 @@ test_rofi() {
     printf '\n[rofi]\n'
 
     reset_state; reset_rofi
-    printf '40 / 10\n' > "$TEST_TMP/rofi.choices"
+    printf '40 / 10\nDSA graphs\n' > "$TEST_TMP/rofi.choices"
     "$ROFI" >/dev/null 2>&1
-    eq "preset: work state" "work" "$(cat "$(state_file state)")"
-    eq "preset: durations 40/10" "2400 600" "$(cat "$(state_file durations)")"
+    eq "preset: work phase" "work" "$(state_field phase)"
+    eq "preset: durations 40/10" "2400" "$(state_field planned_work_s)"
     sleep 0.6
     eq "preset: music playing" "playing" "$(ctl status 2>&1)"
     has "preset: started notification" "Started: 40m work / 10m break" "$(cat "$TEST_TMP/dunst.log")"
 
     reset_state; reset_rofi
-    printf 'Custom\n45\n15\n' > "$TEST_TMP/rofi.choices"
+    printf 'Custom\n45\n15\nML lecture\n' > "$TEST_TMP/rofi.choices"
     "$ROFI" >/dev/null 2>&1
-    eq "custom: durations 45/15" "2700 900" "$(cat "$(state_file durations)")"
+    eq "custom: work duration 45" "2700" "$(state_field planned_work_s)"
+    eq "custom: break duration 15" "900" "$(state_field planned_break_s)"
     sleep 0.6
     eq "custom: music playing" "playing" "$(ctl status 2>&1)"
 
@@ -288,11 +318,15 @@ test_syntax() {
     bash -n "$POMODORO" && ok "pomodoro.sh syntax" || bad "pomodoro.sh syntax"
     bash -n "$ROFI" && ok "rofi_pomodoro.sh syntax" || bad "rofi_pomodoro.sh syntax"
     bash -n "$WRAPPER" && ok "whitenoise.sh syntax" || bad "whitenoise.sh syntax"
+    for file in pomodoro.py pomodoro_lib.py pomodoro_stats.py; do
+        python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$SCRIPTS/$file" \
+            && ok "$file syntax" || bad "$file syntax"
+    done
     python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$CTL" \
         && ok "whitenoise-ctl.py syntax" || bad "whitenoise-ctl.py syntax"
 }
 
-printf 'Pomodoro <-> white-noise integration tests (isolated)\n'
+printf 'Pomodoro integration tests (isolated)\n'
 IFS=',' read -ra SECTIONS <<< "${TEST_SECTIONS:-ctl,timer,rofi,dunst,wrapper,syntax}"
 for section in "${SECTIONS[@]}"; do
     case "$section" in
