@@ -25,6 +25,6 @@ bash tests/test_pomodoro.sh                 # isolated integration tests
 
 All paths can be overridden with `POMODORO_STATE_DIR`, `POMODORO_DATA_DIR`,
 `POMODORO_MD_DIR`, `POMODORO_LOG_FILE`, and `POMODORO_PROMPT_MODE` for isolated
-testing. No test touches the live timer or the real white-noise player.
+testing. No test touches the live timer or the real gamma-wave player.
 
 I've made sure these scripts are executable and provide the output in a format that Polybar can easily consume.
